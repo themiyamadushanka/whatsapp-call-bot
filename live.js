@@ -29,7 +29,7 @@ const LIVE_URL =
   BASE_HTTP_URL.replace(/^http/, 'ws') + '/v1/live/general';
 const GREETING_TEXT =
   process.env.GREETING_TEXT ||
-  'Hello! Thanks for calling. How can I help you today?';
+'Hello, thank you for calling Omixelo. You are speaking with our AI assistant. How may I assist you today?';
 
 let activeWs = null;
 let capture = null;
