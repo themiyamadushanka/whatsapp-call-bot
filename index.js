@@ -22,6 +22,7 @@ let state = {
 let browser = null;
 let watcher = null;
 let sessionSaved = false;
+let isReloadingQr = false;
 
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -105,36 +106,46 @@ async function onCallAnswered(caller) {
   // 4. await audio.speakToCaller(replyFile);              // Play into virtual mic
 }
 
-// Look for an incoming call's Accept/Answer button and click it automatically
+// Look for a real incoming WhatsApp call Accept button and click it automatically
 async function checkAndAnswerCall(page) {
   const result = await page.evaluate(() => {
-    const acceptSelectors = [
-      'button[aria-label*="Accept" i]',
-      'button[aria-label*="Answer" i]',
-      'div[role="button"][aria-label*="Accept" i]',
-      'div[role="button"][aria-label*="Answer" i]',
+    const isVisible = (el) => el && el.offsetParent !== null;
+
+    // Only match actual call accept buttons (never generic "Accept" popups)
+    const callAcceptSelectors = [
       'span[data-icon="call-accept"]',
-      'span[data-icon="call-answer"]'
+      'span[data-icon="call-answer"]',
+      'button[aria-label*="Accept voice call" i]',
+      'button[aria-label*="Accept video call" i]',
+      'button[aria-label*="Answer call" i]',
+      'div[role="button"][aria-label*="Accept voice call" i]',
+      'div[role="button"][aria-label*="Accept video call" i]',
+      'div[role="button"][aria-label*="Answer call" i]'
     ];
 
-    for (const sel of acceptSelectors) {
+    for (const sel of callAcceptSelectors) {
       const el = document.querySelector(sel);
-      if (el) {
+      if (isVisible(el)) {
         const btn = el.closest('button, [role="button"]') || el;
-        const dialog = btn.closest('[role="dialog"], [data-testid*="call"]') || document.body;
-        const nameEl = dialog.querySelector('span[dir="auto"], h1, h2');
-        const caller = nameEl ? nameEl.textContent.trim() : 'Unknown caller';
-
+        const container = btn.closest('[role="dialog"], [data-testid*="call"]');
+        let caller = 'Unknown caller';
+        if (container) {
+          const nameEl = container.querySelector('span[dir="auto"], h1, h2');
+          if (nameEl && nameEl.textContent.trim()) {
+            caller = nameEl.textContent.trim();
+          }
+        }
         btn.click();
         return { answered: true, caller };
       }
     }
 
-    const endCallBtn = document.querySelector(
+    // Check if we are currently in an active call
+    const endCallEl = document.querySelector(
       'button[aria-label*="End call" i], div[role="button"][aria-label*="End call" i], span[data-icon="call-end"]'
     );
 
-    return { answered: false, inCall: Boolean(endCallBtn) };
+    return { answered: false, inCall: isVisible(endCallEl) };
   });
 
   if (result.answered) {
@@ -156,10 +167,57 @@ async function checkAndAnswerCall(page) {
   }
 }
 
+// Check if WhatsApp's "Select/Click to reload QR code" overlay is shown and refresh it
+async function reloadExpiredQrIfNeeded(page) {
+  if (isReloadingQr) return true;
+
+  const qrExpired = await page.evaluate(() => {
+    const bodyText = document.body ? document.body.innerText : '';
+    const hasReloadText = /reload qr code/i.test(bodyText);
+
+    // Try clicking any reload button or refresh icon inside the QR area
+    const candidates = Array.from(
+      document.querySelectorAll('button, [role="button"], span[data-icon*="refresh"]')
+    );
+    const reloadBtn = candidates.find((el) => {
+      const label = `${el.textContent || ''} ${el.getAttribute('aria-label') || ''}`;
+      return /reload qr/i.test(label) || (el.getAttribute('data-icon') || '').includes('refresh');
+    });
+
+    if (reloadBtn) {
+      (reloadBtn.closest('button, [role="button"]') || reloadBtn).click();
+      return 'clicked';
+    }
+    return hasReloadText ? 'reload_page' : false;
+  });
+
+  if (!qrExpired) return false;
+
+  isReloadingQr = true;
+  state.status = 'loading';
+  state.qrImage = null;
+  state.message = 'QR expired — loading a fresh QR code...';
+
+  if (qrExpired === 'clicked') {
+    console.log('QR code expired — auto-clicked reload button!');
+    setTimeout(() => { isReloadingQr = false; }, 3000);
+  } else {
+    console.log('QR code expired — refreshing WhatsApp Web for a fresh QR...');
+    try {
+      await page.reload({ waitUntil: 'networkidle2', timeout: 60000 });
+    } catch (err) {
+      console.error('QR reload error:', err.message);
+    } finally {
+      isReloadingQr = false;
+    }
+  }
+  return true;
+}
+
 // Open WhatsApp Web, reuse saved credentials, and watch for incoming calls
 async function startWhatsApp() {
   try {
-    // Create virtual PulseAudio speaker & mic before launching Chromium
+    // Auto-start PulseAudio and create virtual speaker & mic
     audio.setupPulseAudio();
 
     const foundSession = hasSavedCredentials();
@@ -235,24 +293,8 @@ async function startWhatsApp() {
           return;
         }
 
-        // Auto-click WhatsApp's "Select to reload QR code" overlay if QR timed out
-        const reloaded = await page.evaluate(() => {
-          const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
-          const reloadBtn = buttons.find((el) =>
-            /reload qr/i.test(el.textContent || el.getAttribute('aria-label') || '')
-          );
-          if (reloadBtn) {
-            reloadBtn.click();
-            return true;
-          }
-          return false;
-        });
-
-        if (reloaded) {
-          console.log('QR code timed out — auto-clicked reload!');
-          state.status = 'loading';
-          state.qrImage = null;
-          state.message = 'Reloading fresh QR code...';
+        // If QR expired ("Select to reload QR code"), refresh it instead of screenshotting the box
+        if (await reloadExpiredQrIfNeeded(page)) {
           return;
         }
 
