@@ -32,7 +32,7 @@ app.get('/api/status', (req, res) => {
   res.json(state);
 });
 
-// Debug endpoint: inspect visible buttons while a call is ringing
+// Debug endpoint: inspect visible buttons on WhatsApp Web right now
 app.get('/api/debug', async (req, res) => {
   if (!activePage) return res.json({ error: 'Page not ready yet' });
   try {
@@ -131,21 +131,20 @@ async function onCallAnswered(caller) {
   // 4. await audio.speakToCaller(replyFile);              // Play into virtual mic
 }
 
-// Install an instant MutationObserver inside WhatsApp Web so calls are answered immediately
+// Install an instant MutationObserver inside WhatsApp Web so every call is answered reliably
 async function installCallObserver(page) {
   if (callObserverInstalled) return;
   callObserverInstalled = true;
 
-  // Expose a callback so the browser page can notify Node.js the instant a call starts/ends
-  await page.exposeFunction('notifyCallState', (event, caller) => {
+  await page.exposeFunction('notifyCallState', (event, caller, detail) => {
     if (event === 'answered') {
-      console.log(`Incoming call from "${caller}" detected — auto-answered instantly!`);
+      console.log(`Incoming call from "${caller}" answered! (clicked: ${detail})`);
       state.status = 'in_call';
       state.caller = caller;
       state.message = `In call with ${caller} (auto-answered)`;
       onCallAnswered(caller);
     } else if (event === 'ended' && state.status === 'in_call') {
-      console.log('Call ended. Back to waiting for calls.');
+      console.log('Call ended. Back to waiting for calls...');
       state.status = 'logged_in';
       state.caller = null;
       state.message = 'WhatsApp connected — waiting for calls...';
@@ -154,66 +153,93 @@ async function installCallObserver(page) {
 
   await page.evaluate(() => {
     let inCall = false;
+    let sawActiveCallUI = false;
     let lastAnswerTime = 0;
+
+    const isVisible = (el) => {
+      if (!el) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
 
     const getLabel = (el) =>
       `${el.textContent || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`.trim();
 
-    function scanForCall() {
-      const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
+    function extractCallerName(container) {
+      if (!container) return 'Unknown caller';
+      const lines = (container.innerText || '')
+        .split('\n')
+        .map((s) => s.trim())
+        .filter((s) => s && !/^(accept|decline|reject|ignore|answer|incoming|voice call|video call|whatsapp|wa-wordmark)/i.test(s));
+      return lines[0] || 'Unknown caller';
+    }
 
-      // Check for incoming call popup (Decline/Reject/Ignore + Accept/Answer)
-      const hasDecline = buttons.some((el) =>
-        el.offsetParent !== null && (
-          /\b(decline|reject|ignore)\b/i.test(getLabel(el)) ||
-          Boolean(el.querySelector('span[data-icon*="call-decline"], span[data-icon*="call-reject"]'))
-        )
+    function scanForCall() {
+      const visibleButtons = Array.from(document.querySelectorAll('button, [role="button"]')).filter(isVisible);
+
+      // 1. Find the Decline/Reject/Ignore button of an incoming call popup
+      const declineBtn = visibleButtons.find((el) =>
+        /\b(decline|reject|ignore)\b/i.test(getLabel(el)) ||
+        Boolean(el.querySelector('span[data-icon*="decline"], span[data-icon*="reject"]'))
       );
 
-      if (hasDecline && Date.now() - lastAnswerTime > 3000) {
-        const acceptBtn = buttons.find((el) =>
-          el.offsetParent !== null && (
+      if (declineBtn && Date.now() - lastAnswerTime > 2500) {
+        // Only look for Accept INSIDE the same incoming-call container (never the sidebar!)
+        const callContainer =
+          declineBtn.closest('[role="dialog"], [data-testid*="call"]') ||
+          declineBtn.parentElement?.parentElement ||
+          document.body;
+
+        const containerButtons = Array.from(
+          callContainer.querySelectorAll('button, [role="button"]')
+        ).filter(isVisible);
+
+        const acceptBtn = containerButtons.find((el) =>
+          el !== declineBtn && (
             /\b(accept|answer|join)\b/i.test(getLabel(el)) ||
-            Boolean(el.querySelector('span[data-icon*="call-accept"], span[data-icon*="call-answer"], span[data-icon*="phone"]'))
+            Boolean(el.querySelector('span[data-icon*="call-accept"], span[data-icon*="call-answer"], span[data-icon*="call"]'))
           )
         );
 
         if (acceptBtn) {
           lastAnswerTime = Date.now();
           inCall = true;
-          const container = acceptBtn.closest('[role="dialog"], [data-testid*="call"]');
-          let caller = 'Unknown caller';
-          if (container) {
-            const nameEl = container.querySelector('span[dir="auto"], h1, h2');
-            const name = nameEl ? nameEl.textContent.trim() : '';
-            if (name && !/wa-wordmark|whatsapp/i.test(name)) caller = name;
-          }
+          sawActiveCallUI = false;
+
+          const caller = extractCallerName(callContainer);
+          const detail = getLabel(acceptBtn) || acceptBtn.querySelector('[data-icon]')?.getAttribute('data-icon') || 'button';
+
+          // Trigger pointer + mouse click so React always handles it
+          acceptBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+          acceptBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
           acceptBtn.click();
-          window.notifyCallState('answered', caller);
+
+          window.notifyCallState('answered', caller, detail);
           return;
         }
       }
 
-      // Check if an active call just ended
-      if (inCall && Date.now() - lastAnswerTime > 2000) {
-        const hasEndBtn = buttons.some((el) =>
-          el.offsetParent !== null && (
-            /\b(end call|leave call|hang up)\b/i.test(getLabel(el)) ||
-            Boolean(el.querySelector('span[data-icon*="call-end"]'))
-          )
+      // 2. Track active call screen and only fire "ended" once the active call truly finishes
+      if (inCall) {
+        const hasEndBtn = visibleButtons.some((el) =>
+          /\b(end call|leave call|hang up|mute)\b/i.test(getLabel(el)) ||
+          Boolean(el.querySelector('span[data-icon*="call-end"], span[data-icon*="end-call"]'))
         );
-        if (!hasEndBtn) {
+
+        if (hasEndBtn) {
+          sawActiveCallUI = true;
+        } else if (sawActiveCallUI || Date.now() - lastAnswerTime > 5000) {
           inCall = false;
-          window.notifyCallState('ended', null);
+          sawActiveCallUI = false;
+          window.notifyCallState('ended', null, '');
         }
       }
     }
 
-    // Fire immediately whenever WhatsApp Web adds/changes DOM elements
+    // Fire immediately on DOM changes + lightweight 500ms backup check
     const observer = new MutationObserver(scanForCall);
     observer.observe(document.body, { childList: true, subtree: true });
-
-    // Run once right away
+    setInterval(scanForCall, 500);
     scanForCall();
   });
 
