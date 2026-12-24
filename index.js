@@ -142,13 +142,14 @@ function onCallAnswered(caller) {
   });
 }
 
-// Install an instant MutationObserver inside WhatsApp Web so every call is answered reliably
+// Install an instant MutationObserver inside WhatsApp Web so every call is answered once and stays live
 async function installCallObserver(page) {
   if (callObserverInstalled) return;
   callObserverInstalled = true;
 
   await page.exposeFunction('notifyCallState', (event, caller, detail) => {
     if (event === 'answered') {
+      if (state.status === 'in_call') return; // Never double-start for the same call
       console.log(`Incoming call from "${caller}" answered! (clicked: ${detail})`);
       state.status = 'in_call';
       state.caller = caller;
@@ -167,6 +168,7 @@ async function installCallObserver(page) {
     let inCall = false;
     let sawActiveCallUI = false;
     let lastAnswerTime = 0;
+    let missingCount = 0;
 
     const isVisible = (el) => {
       if (!el) return false;
@@ -182,67 +184,84 @@ async function installCallObserver(page) {
       const lines = (container.innerText || '')
         .split('\n')
         .map((s) => s.trim())
-        .filter((s) => s && !/^(accept|decline|reject|ignore|answer|incoming|voice call|video call|whatsapp|wa-wordmark)/i.test(s));
+        .filter((s) => s && !/^(accept|decline|reject|ignore|answer|incoming|voice call|video call|whatsapp|wa-wordmark|ic-)/i.test(s));
       return lines[0] || 'Unknown caller';
     }
 
     function scanForCall() {
       const visibleButtons = Array.from(document.querySelectorAll('button, [role="button"]')).filter(isVisible);
 
-      // 1. Find the Decline/Reject/Ignore button of an incoming call popup
-      const declineBtn = visibleButtons.find((el) =>
-        /\b(decline|reject|ignore)\b/i.test(getLabel(el)) ||
-        Boolean(el.querySelector('span[data-icon*="decline"], span[data-icon*="reject"]'))
-      );
-
-      if (declineBtn && Date.now() - lastAnswerTime > 2500) {
-        const callContainer =
-          declineBtn.closest('[role="dialog"], [data-testid*="call"]') ||
-          declineBtn.parentElement?.parentElement ||
-          document.body;
-
-        const containerButtons = Array.from(
-          callContainer.querySelectorAll('button, [role="button"]')
-        ).filter(isVisible);
-
-        const acceptBtn = containerButtons.find((el) =>
-          el !== declineBtn && (
-            /\b(accept|answer|join)\b/i.test(getLabel(el)) ||
-            Boolean(el.querySelector('span[data-icon*="call-accept"], span[data-icon*="call-answer"], span[data-icon*="call"]'))
-          )
+      // 1. Only answer when NOT already in a call (prevents double-clicking Accept!)
+      if (!inCall) {
+        const declineBtn = visibleButtons.find((el) =>
+          /\b(decline|reject|ignore)\b/i.test(getLabel(el)) ||
+          Boolean(el.querySelector('span[data-icon*="decline"], span[data-icon*="reject"]'))
         );
 
-        if (acceptBtn) {
-          lastAnswerTime = Date.now();
-          inCall = true;
-          sawActiveCallUI = false;
+        if (declineBtn && Date.now() - lastAnswerTime > 2000) {
+          const callContainer =
+            declineBtn.closest('[role="dialog"], [data-testid*="call"]') ||
+            declineBtn.parentElement?.parentElement ||
+            document.body;
 
-          const caller = extractCallerName(callContainer);
-          const detail = getLabel(acceptBtn) || acceptBtn.querySelector('[data-icon]')?.getAttribute('data-icon') || 'button';
+          const containerButtons = Array.from(
+            callContainer.querySelectorAll('button, [role="button"]')
+          ).filter(isVisible);
 
-          acceptBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-          acceptBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
-          acceptBtn.click();
+          const acceptBtn = containerButtons.find((el) =>
+            el !== declineBtn && (
+              /\b(accept|answer|join)\b/i.test(getLabel(el)) ||
+              Boolean(el.querySelector('span[data-icon*="call-accept"], span[data-icon*="call-answer"], span[data-icon*="ic-call"]'))
+            )
+          );
 
-          window.notifyCallState('answered', caller, detail);
-          return;
+          if (acceptBtn) {
+            lastAnswerTime = Date.now();
+            inCall = true;
+            sawActiveCallUI = false;
+            missingCount = 0;
+
+            const caller = extractCallerName(callContainer);
+            const detail = getLabel(acceptBtn) || acceptBtn.querySelector('[data-icon]')?.getAttribute('data-icon') || 'button';
+
+            acceptBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+            acceptBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+            acceptBtn.click();
+
+            window.notifyCallState('answered', caller, detail);
+            return;
+          }
         }
+        return;
       }
 
-      // 2. Track active call screen and only fire "ended" once the active call truly finishes
-      if (inCall) {
-        const hasEndBtn = visibleButtons.some((el) =>
-          /\b(end call|leave call|hang up|mute)\b/i.test(getLabel(el)) ||
-          Boolean(el.querySelector('span[data-icon*="call-end"], span[data-icon*="end-call"]'))
+      // 2. While in a call, detect active call controls (including WhatsApp 2026 ic-* icons)
+      const hasActiveCallControls = visibleButtons.some((el) => {
+        const label = getLabel(el);
+        const icon = el.querySelector('[data-icon]')?.getAttribute('data-icon') || '';
+        return (
+          /\b(end call|leave call|hang up|mute|unmute|turn off camera|turn on camera)\b/i.test(label) ||
+          /end-call|call-end|ic-call-end|ic-mic|mic-off/i.test(icon)
         );
+      });
 
-        if (hasEndBtn) {
-          sawActiveCallUI = true;
-        } else if (sawActiveCallUI || Date.now() - lastAnswerTime > 5000) {
+      if (hasActiveCallControls) {
+        sawActiveCallUI = true;
+        missingCount = 0;
+      } else if (sawActiveCallUI) {
+        // Require 3 consecutive checks (~1.5s) with no call controls before ending
+        missingCount++;
+        if (missingCount >= 3) {
           inCall = false;
           sawActiveCallUI = false;
+          missingCount = 0;
           window.notifyCallState('ended', null, '');
         }
+      } else if (Date.now() - lastAnswerTime > 15000) {
+        // Fallback if call never connected after 15 seconds
+        inCall = false;
+        missingCount = 0;
+        window.notifyCallState('ended', null, '');
       }
     }
 

@@ -26,13 +26,19 @@ const LIVE_URL =
   process.env.GEMINI_LIVE_URL ||
   'wss://whresponse-gemini-tts.onrender.com/v1/live/general';
 
-let ws = null;
+let activeWs = null;
 let capture = null;
 let speaker = null;
 
 // Start real-time two-way voice bridge between WhatsApp call and Gemini Live
 function startCallBridge({ onTranscript } = {}) {
-  stopCallBridge(); // Clean up any previous session
+  // Never start a duplicate bridge if one is already connecting or open
+  if (activeWs && (activeWs.readyState === WebSocket.CONNECTING || activeWs.readyState === WebSocket.OPEN)) {
+    console.log('[Live] Already connected to Gemini Live — ignoring duplicate start.');
+    return;
+  }
+
+  stopCallBridge();
 
   const token = process.env.TTS_BEARER_TOKEN;
   if (!token) {
@@ -43,20 +49,23 @@ function startCallBridge({ onTranscript } = {}) {
   console.log('[Live] Connecting to Gemini Live gateway...');
   speaker = audio.startAiSpeaker();
 
-  ws = new WebSocket(LIVE_URL, {
+  const socket = new WebSocket(LIVE_URL, {
     headers: { Authorization: `Bearer ${token}` },
     perMessageDeflate: false
   });
+  activeWs = socket;
 
-  // Track live transcript buffers so we can show clean real-time text
   let currentRole = null;
   let currentText = '';
 
-  ws.on('open', () => {
+  socket.on('open', () => {
+    if (activeWs !== socket) return;
     console.log('[Live] WebSocket connected — waiting for Gemini Live ready...');
   });
 
-  ws.on('message', (data, isBinary) => {
+  socket.on('message', (data, isBinary) => {
+    if (activeWs !== socket) return;
+
     // 1. Binary frame = 24kHz PCM audio from Gemini Live -> play into virtual mic
     if (isBinary) {
       if (speaker) speaker.write(data);
@@ -72,8 +81,8 @@ function startCallBridge({ onTranscript } = {}) {
         console.log('[Live] Gemini Live READY! Streaming caller voice in real time...');
         if (!capture) {
           capture = audio.startCallerCapture((pcmChunk) => {
-            if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 32000) {
-              ws.send(pcmChunk, { binary: true });
+            if (activeWs === socket && socket.readyState === WebSocket.OPEN && socket.bufferedAmount < 32000) {
+              socket.send(pcmChunk, { binary: true });
             }
           });
         }
@@ -106,8 +115,8 @@ function startCallBridge({ onTranscript } = {}) {
 
       if (type === 'resume_needed') {
         console.log('\n[Live] Resuming Gemini Live session...');
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ event_type: 'resume' }));
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ event_type: 'resume' }));
         }
       }
     } catch (err) {
@@ -115,16 +124,19 @@ function startCallBridge({ onTranscript } = {}) {
     }
   });
 
-  ws.on('unexpected-response', (_, res) => {
-    console.error(`[Live] Gateway rejected connection (HTTP ${res.statusCode}). Check TTS_BEARER_TOKEN or if another call is active.`);
+  socket.on('unexpected-response', (_, res) => {
+    if (activeWs !== socket) return;
+    console.error(`[Live] Gateway rejected connection (HTTP ${res.statusCode}).`);
     stopCallBridge();
   });
 
-  ws.on('error', (err) => {
+  socket.on('error', (err) => {
+    if (activeWs !== socket) return;
     console.error('[Live] WebSocket error:', err.message);
   });
 
-  ws.on('close', (code) => {
+  socket.on('close', (code) => {
+    if (activeWs !== socket) return;
     console.log(`\n[Live] Gemini Live connection closed (code ${code}).`);
     stopCallBridge();
   });
@@ -140,9 +152,10 @@ function stopCallBridge() {
     speaker.stop();
     speaker = null;
   }
-  if (ws) {
-    try { ws.close(); } catch {}
-    ws = null;
+  if (activeWs) {
+    const old = activeWs;
+    activeWs = null;
+    try { old.close(); } catch {}
   }
 }
 
