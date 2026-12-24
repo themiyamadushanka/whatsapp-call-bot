@@ -20,6 +20,7 @@ let state = {
 };
 
 let browser = null;
+let activePage = null;
 let watcher = null;
 let sessionSaved = false;
 let isReloadingQr = false;
@@ -30,6 +31,27 @@ app.get('/api/status', (req, res) => {
   res.json(state);
 });
 
+// Debug endpoint: inspect visible buttons while a call is ringing
+app.get('/api/debug', async (req, res) => {
+  if (!activePage) return res.json({ error: 'Page not ready yet' });
+  try {
+    const buttons = await activePage.evaluate(() => {
+      return Array.from(document.querySelectorAll('button, [role="button"]'))
+        .filter((el) => el.offsetParent !== null)
+        .map((el) => ({
+          text: (el.textContent || '').trim().slice(0, 60),
+          aria: el.getAttribute('aria-label') || '',
+          title: el.getAttribute('title') || '',
+          testid: el.getAttribute('data-testid') || '',
+          icon: el.querySelector('[data-icon]')?.getAttribute('data-icon') || ''
+        }));
+    });
+    res.json({ status: state.status, buttonCount: buttons.length, buttons });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Clear saved session if you ever want to scan a new QR code
 app.post('/api/logout', async (req, res) => {
   try {
@@ -37,6 +59,7 @@ app.post('/api/logout', async (req, res) => {
     if (browser) {
       await browser.close();
       browser = null;
+      activePage = null;
     }
     fs.rmSync(SESSION_DIR, { recursive: true, force: true });
     fs.rmSync(STORAGE_FILE, { force: true });
@@ -109,43 +132,74 @@ async function onCallAnswered(caller) {
 // Look for a real incoming WhatsApp call Accept button and click it automatically
 async function checkAndAnswerCall(page) {
   const result = await page.evaluate(() => {
-    const isVisible = (el) => el && el.offsetParent !== null;
+    const isVisible = (el) => {
+      if (!el) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
 
-    // Only match actual call accept buttons (never generic "Accept" popups)
-    const callAcceptSelectors = [
-      'span[data-icon="call-accept"]',
-      'span[data-icon="call-answer"]',
-      'button[aria-label*="Accept voice call" i]',
-      'button[aria-label*="Accept video call" i]',
-      'button[aria-label*="Answer call" i]',
-      'div[role="button"][aria-label*="Accept voice call" i]',
-      'div[role="button"][aria-label*="Accept video call" i]',
-      'div[role="button"][aria-label*="Answer call" i]'
-    ];
+    const getLabel = (el) =>
+      `${el.textContent || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`.trim();
 
-    for (const sel of callAcceptSelectors) {
-      const el = document.querySelector(sel);
-      if (isVisible(el)) {
-        const btn = el.closest('button, [role="button"]') || el;
-        const container = btn.closest('[role="dialog"], [data-testid*="call"]');
-        let caller = 'Unknown caller';
-        if (container) {
-          const nameEl = container.querySelector('span[dir="auto"], h1, h2');
-          if (nameEl && nameEl.textContent.trim()) {
-            caller = nameEl.textContent.trim();
-          }
+    const visibleButtons = Array.from(document.querySelectorAll('button, [role="button"]')).filter(isVisible);
+
+    // 1. Best check: incoming call popup has BOTH a Decline/Reject/Ignore button AND an Accept/Answer button
+    const hasDeclineBtn = visibleButtons.some((el) =>
+      /\b(decline|reject|ignore)\b/i.test(getLabel(el)) ||
+      Boolean(el.querySelector('span[data-icon*="call-decline"], span[data-icon*="call-reject"]'))
+    );
+
+    let acceptBtn = null;
+
+    if (hasDeclineBtn) {
+      acceptBtn = visibleButtons.find((el) =>
+        /\b(accept|answer|join)\b/i.test(getLabel(el)) ||
+        Boolean(el.querySelector('span[data-icon*="call-accept"], span[data-icon*="call-answer"], span[data-icon*="phone"]'))
+      );
+    }
+
+    // 2. Direct call-specific icon or aria-label fallback
+    if (!acceptBtn) {
+      const directSelectors = [
+        'span[data-icon="call-accept"]',
+        'span[data-icon="call-answer"]',
+        'button[aria-label*="Accept voice call" i]',
+        'button[aria-label*="Accept video call" i]',
+        'button[aria-label*="Answer call" i]',
+        'div[role="button"][aria-label*="Accept voice call" i]',
+        'div[role="button"][aria-label*="Accept video call" i]',
+        'div[role="button"][aria-label*="Answer call" i]'
+      ];
+      for (const sel of directSelectors) {
+        const el = document.querySelector(sel);
+        if (isVisible(el)) {
+          acceptBtn = el.closest('button, [role="button"]') || el;
+          break;
         }
-        btn.click();
-        return { answered: true, caller };
       }
     }
 
+    if (acceptBtn) {
+      const container = acceptBtn.closest('[role="dialog"], [data-testid*="call"]');
+      let caller = 'Unknown caller';
+      if (container) {
+        const nameEl = container.querySelector('span[dir="auto"], h1, h2');
+        const name = nameEl ? nameEl.textContent.trim() : '';
+        if (name && !/wa-wordmark|whatsapp/i.test(name)) {
+          caller = name;
+        }
+      }
+      acceptBtn.click();
+      return { answered: true, caller };
+    }
+
     // Check if we are currently in an active call
-    const endCallEl = document.querySelector(
-      'button[aria-label*="End call" i], div[role="button"][aria-label*="End call" i], span[data-icon="call-end"]'
+    const endCallEl = visibleButtons.find((el) =>
+      /\b(end call|leave call|hang up)\b/i.test(getLabel(el)) ||
+      Boolean(el.querySelector('span[data-icon*="call-end"]'))
     );
 
-    return { answered: false, inCall: isVisible(endCallEl) };
+    return { answered: false, inCall: Boolean(endCallEl) };
   });
 
   if (result.answered) {
@@ -175,7 +229,6 @@ async function reloadExpiredQrIfNeeded(page) {
     const bodyText = document.body ? document.body.innerText : '';
     const hasReloadText = /reload qr code/i.test(bodyText);
 
-    // Try clicking any reload button or refresh icon inside the QR area
     const candidates = Array.from(
       document.querySelectorAll('button, [role="button"], span[data-icon*="refresh"]')
     );
@@ -241,14 +294,19 @@ async function startWhatsApp() {
       ]
     });
 
-    // Grant microphone permission automatically for web.whatsapp.com
+    // Grant microphone, camera, and notifications permissions automatically
     const context = browser.defaultBrowserContext();
-    await context.overridePermissions('https://web.whatsapp.com', ['microphone']);
+    await context.overridePermissions('https://web.whatsapp.com', [
+      'microphone',
+      'camera',
+      'notifications'
+    ]);
 
     const page = await browser.newPage();
+    activePage = page;
 
     await page.setUserAgent(
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36'
     );
     await page.setViewport({ width: 1280, height: 800 });
 
