@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WhatsApp Call Bot</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      background: #f0f2f5;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      margin: 0;
+    }
+    .card {
+      background: #ffffff;
+      padding: 32px;
+      border-radius: 12px;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.1);
+      text-align: center;
+      width: 340px;
+    }
+    h2 { margin-top: 0; color: #111b21; }
+    #message {
+      color: #54656f;
+      margin-bottom: 20px;
+      font-size: 15px;
+      line-height: 1.4;
+    }
+    #qr {
+      display: none;
+      width: 260px;
+      height: 260px;
+      margin: 0 auto;
+      border: 8px solid #ffffff;
+      border-radius: 8px;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+    }
+    .connected { color: #008069 !important; font-weight: bold; }
+    .in-call { color: #2563eb !important; font-weight: bold; }
+    #logoutBtn {
+      display: none;
+      margin-top: 16px;
+      padding: 10px 18px;
+      border: none;
+      border-radius: 8px;
+      background: #dc2626;
+      color: #ffffff;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    #logoutBtn:hover { background: #b91c1c; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>WhatsApp Call Bot</h2>
+    <p id="message">Connecting to server...</p>
+    <img id="qr" alt="WhatsApp QR Code" />
+    <button id="logoutBtn" onclick="clearSession()">Clear Saved Session</button>
+  </div>
+
+  <script>
+    const messageEl = document.getElementById('message');
+    const qrEl = document.getElementById('qr');
+    const logoutBtn = document.getElementById('logoutBtn');
+
+    async function checkStatus() {
+      try {
+        const res = await fetch('/api/status');
+        const data = await res.json();
+
+        messageEl.textContent = data.message;
+        messageEl.className = '';
+        if (data.status === 'logged_in') messageEl.classList.add('connected');
+        if (data.status === 'in_call') messageEl.classList.add('in-call');
+
+        if (data.status === 'qr_ready' && data.qrImage) {
+          qrEl.src = data.qrImage;
+          qrEl.style.display = 'block';
+        } else {
+          qrEl.style.display = 'none';
+        }
+
+        const isActive = data.status === 'logged_in' || data.status === 'in_call';
+        logoutBtn.style.display = isActive ? 'inline-block' : 'none';
+      } catch (err) {
+        messageEl.textContent = 'Waiting for localhost server...';
+        messageEl.className = '';
+        qrEl.style.display = 'none';
+        logoutBtn.style.display = 'none';
+      }
+    }
+
+    async function clearSession() {
+      logoutBtn.disabled = true;
+      messageEl.textContent = 'Clearing saved session...';
+      await fetch('/api/logout', { method: 'POST' });
+      logoutBtn.disabled = false;
+    }
+
+    checkStatus();
+    setInterval(checkStatus, 1000);
+  </script>
+</body>
+</html>

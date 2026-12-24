@@ -1,0 +1,5 @@
+node_modules/
+session/
+session-storage.json
+*.wav
+*.mp3
