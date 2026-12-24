@@ -16,16 +16,16 @@
     }
     .card {
       background: #ffffff;
-      padding: 32px;
+      padding: 28px;
       border-radius: 12px;
       box-shadow: 0 4px 16px rgba(0, 0, 0, 0.1);
       text-align: center;
-      width: 340px;
+      width: 380px;
     }
     h2 { margin-top: 0; color: #111b21; }
     #message {
       color: #54656f;
-      margin-bottom: 20px;
+      margin-bottom: 18px;
       font-size: 15px;
       line-height: 1.4;
     }
@@ -40,6 +40,21 @@
     }
     .connected { color: #008069 !important; font-weight: bold; }
     .in-call { color: #2563eb !important; font-weight: bold; }
+    #transcriptBox {
+      display: none;
+      text-align: left;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 12px;
+      max-height: 220px;
+      overflow-y: auto;
+      margin-top: 12px;
+      font-size: 13px;
+    }
+    .line { margin-bottom: 8px; line-height: 1.4; }
+    .role-user { color: #0f766e; font-weight: bold; }
+    .role-ai { color: #1d4ed8; font-weight: bold; }
     #logoutBtn {
       display: none;
       margin-top: 16px;
@@ -59,13 +74,21 @@
     <h2>WhatsApp Call Bot</h2>
     <p id="message">Connecting to server...</p>
     <img id="qr" alt="WhatsApp QR Code" />
+    <div id="transcriptBox"></div>
     <button id="logoutBtn" onclick="clearSession()">Clear Saved Session</button>
   </div>
 
   <script>
     const messageEl = document.getElementById('message');
     const qrEl = document.getElementById('qr');
+    const transcriptBox = document.getElementById('transcriptBox');
     const logoutBtn = document.getElementById('logoutBtn');
+
+    function escapeHtml(str) {
+      return str.replace(/[&<>"']/g, (c) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
 
     async function checkStatus() {
       try {
@@ -84,12 +107,27 @@
           qrEl.style.display = 'none';
         }
 
+        if (data.transcripts && data.transcripts.length > 0) {
+          transcriptBox.style.display = 'block';
+          transcriptBox.innerHTML = data.transcripts
+            .map((t) => {
+              const label = t.role === 'user' ? 'Caller' : 'AI';
+              const cls = t.role === 'user' ? 'role-user' : 'role-ai';
+              return `<div class="line"><span class="${cls}">${label}:</span> ${escapeHtml(t.text)}</div>`;
+            })
+            .join('');
+          transcriptBox.scrollTop = transcriptBox.scrollHeight;
+        } else {
+          transcriptBox.style.display = 'none';
+        }
+
         const isActive = data.status === 'logged_in' || data.status === 'in_call';
         logoutBtn.style.display = isActive ? 'inline-block' : 'none';
       } catch (err) {
         messageEl.textContent = 'Waiting for localhost server...';
         messageEl.className = '';
         qrEl.style.display = 'none';
+        transcriptBox.style.display = 'none';
         logoutBtn.style.display = 'none';
       }
     }
@@ -102,7 +140,7 @@
     }
 
     checkStatus();
-    setInterval(checkStatus, 1000);
+    setInterval(checkStatus, 800);
   </script>
 </body>
 </html>

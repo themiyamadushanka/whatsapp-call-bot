@@ -1,5 +1,6 @@
 node_modules/
 session/
 session-storage.json
+.env
 *.wav
 *.mp3

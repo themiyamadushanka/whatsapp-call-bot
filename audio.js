@@ -2,7 +2,7 @@ const { execSync, spawn } = require('child_process');
 
 // Names of our virtual PulseAudio devices
 const SPEAKER_SINK = 'whatsapp_speaker';     // Chromium sends caller voice here
-const MIC_SINK = 'whatsapp_mic_sink';        // We play TTS audio into this sink
+const MIC_SINK = 'whatsapp_mic_sink';        // We play AI voice into this sink
 const MIC_SOURCE = 'whatsapp_mic';           // Chromium uses this as its microphone
 
 // Make sure XDG_RUNTIME_DIR is set (often missing on headless SSH sessions)
@@ -12,7 +12,6 @@ function ensureRuntimeDir() {
   }
 }
 
-// Helper: run a shell command with XDG_RUNTIME_DIR set
 function run(cmd) {
   ensureRuntimeDir();
   return execSync(cmd, {
@@ -27,14 +26,12 @@ function setupPulseAudio() {
   try {
     ensureRuntimeDir();
 
-    // Start PulseAudio daemon automatically if it isn't running yet
     try {
       run('pactl info');
     } catch {
       console.log('PulseAudio not running — starting it automatically...');
       try { run('pulseaudio --kill'); } catch {}
       run('pulseaudio -D --exit-idle-time=-1');
-      // Give the daemon a brief moment to open its socket
       execSync('sleep 1');
       run('pactl info');
     }
@@ -42,7 +39,6 @@ function setupPulseAudio() {
     const sinks = run('pactl list short sinks');
     const sources = run('pactl list short sources');
 
-    // Virtual Speaker: captures what the caller says in Chromium
     if (!sinks.includes(SPEAKER_SINK)) {
       run(
         `pactl load-module module-null-sink sink_name=${SPEAKER_SINK} sink_properties=device.description=WhatsApp_Speaker`
@@ -50,7 +46,6 @@ function setupPulseAudio() {
       console.log(`Created PulseAudio virtual speaker: ${SPEAKER_SINK}`);
     }
 
-    // Virtual Mic Sink: receives our TTS audio
     if (!sinks.includes(MIC_SINK)) {
       run(
         `pactl load-module module-null-sink sink_name=${MIC_SINK} sink_properties=device.description=WhatsApp_Mic_Sink`
@@ -58,7 +53,6 @@ function setupPulseAudio() {
       console.log(`Created PulseAudio virtual mic sink: ${MIC_SINK}`);
     }
 
-    // Virtual Mic Source: feeds MIC_SINK audio into Chromium as a real microphone
     if (!sources.includes(MIC_SOURCE)) {
       run(
         `pactl load-module module-remap-source master=${MIC_SINK}.monitor source_name=${MIC_SOURCE} source_properties=device.description=WhatsApp_Mic`
@@ -74,51 +68,100 @@ function setupPulseAudio() {
   }
 }
 
-// 2. Record caller's voice from Chromium's virtual speaker into a 16kHz mono WAV (for STT)
-function recordCallerAudio(outputWavPath, seconds = 5) {
+// 2. Real-time capture: stream caller voice (16kHz mono s16le PCM) in 40ms (1280-byte) chunks
+function startCallerCapture(onChunk) {
   ensureRuntimeDir();
-  return new Promise((resolve, reject) => {
-    const ffmpeg = spawn('ffmpeg', [
-      '-y',
+  const FRAME_BYTES = 1280; // 640 samples * 2 bytes = 40ms at 16kHz (matches Gemini Live gateway)
+  let buffer = Buffer.alloc(0);
+
+  const ffmpeg = spawn(
+    'ffmpeg',
+    [
+      '-loglevel', 'error',
       '-f', 'pulse',
       '-i', `${SPEAKER_SINK}.monitor`,
-      '-t', String(seconds),
       '-ar', '16000',
       '-ac', '1',
-      outputWavPath
-    ], { env: process.env });
+      '-f', 's16le',
+      'pipe:1'
+    ],
+    { env: process.env }
+  );
 
-    ffmpeg.on('close', (code) => {
-      if (code === 0) resolve(outputWavPath);
-      else reject(new Error(`ffmpeg record exited with code ${code}`));
-    });
-    ffmpeg.on('error', reject);
+  ffmpeg.stdout.on('data', (data) => {
+    buffer = Buffer.concat([buffer, data]);
+    while (buffer.length >= FRAME_BYTES) {
+      const frame = buffer.subarray(0, FRAME_BYTES);
+      buffer = buffer.subarray(FRAME_BYTES);
+      onChunk(frame);
+    }
   });
+
+  ffmpeg.stderr.on('data', (err) => {
+    const msg = err.toString().trim();
+    if (msg) console.error('[Audio Capture]', msg);
+  });
+
+  return {
+    stop() {
+      try { ffmpeg.kill('SIGTERM'); } catch {}
+    }
+  };
 }
 
-// 3. Play a TTS audio file (.wav or .mp3) into Chromium's virtual microphone
-function speakToCaller(audioFilePath) {
+// 3. Real-time playback: stream 24kHz mono s16le PCM from Gemini Live into WhatsApp's virtual mic
+function startAiSpeaker() {
   ensureRuntimeDir();
-  return new Promise((resolve, reject) => {
-    const ffmpeg = spawn('ffmpeg', [
-      '-re',
-      '-i', audioFilePath,
-      '-f', 'pulse',
-      MIC_SINK
-    ], { env: process.env });
+  let ffmpeg = null;
 
-    ffmpeg.on('close', (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(`ffmpeg play exited with code ${code}`));
+  function launch() {
+    ffmpeg = spawn(
+      'ffmpeg',
+      [
+        '-loglevel', 'error',
+        '-f', 's16le',
+        '-ar', '24000',
+        '-ac', '1',
+        '-i', 'pipe:0',
+        '-f', 'pulse',
+        MIC_SINK
+      ],
+      { env: process.env }
+    );
+
+    ffmpeg.stderr.on('data', (err) => {
+      const msg = err.toString().trim();
+      if (msg) console.error('[Audio Playback]', msg);
     });
-    ffmpeg.on('error', reject);
-  });
+
+    ffmpeg.stdin.on('error', () => {});
+  }
+
+  launch();
+
+  return {
+    write(pcmBuffer) {
+      if (ffmpeg && ffmpeg.stdin && !ffmpeg.stdin.destroyed) {
+        ffmpeg.stdin.write(pcmBuffer);
+      }
+    },
+    // Clear queued AI audio immediately when the caller interrupts
+    reset() {
+      try { ffmpeg?.kill('SIGKILL'); } catch {}
+      launch();
+    },
+    stop() {
+      try { ffmpeg?.stdin?.end(); } catch {}
+      try { ffmpeg?.kill('SIGTERM'); } catch {}
+      ffmpeg = null;
+    }
+  };
 }
 
 module.exports = {
   SPEAKER_SINK,
   MIC_SOURCE,
   setupPulseAudio,
-  recordCallerAudio,
-  speakToCaller
+  startCallerCapture,
+  startAiSpeaker
 };

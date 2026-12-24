@@ -3,6 +3,7 @@ const puppeteer = require('puppeteer');
 const fs = require('fs');
 const path = require('path');
 const audio = require('./audio');
+const live = require('./live');
 
 const app = express();
 const PORT = 3000;
@@ -11,12 +12,13 @@ const PORT = 3000;
 const SESSION_DIR = path.join(__dirname, 'session');
 const STORAGE_FILE = path.join(__dirname, 'session-storage.json');
 
-// Shared state sent to the localhost webpage (no chats are ever shown)
+// Shared state sent to the localhost webpage (no WhatsApp chats are ever shown)
 let state = {
   status: 'starting', // 'starting' | 'loading' | 'qr_ready' | 'logged_in' | 'in_call' | 'error'
   qrImage: null,
   message: 'Launching Chromium...',
-  caller: null
+  caller: null,
+  transcripts: []     // Live real-time Caller & AI speech text during a call
 };
 
 let browser = null;
@@ -56,6 +58,7 @@ app.get('/api/debug', async (req, res) => {
 // Clear saved session if you ever want to scan a new QR code
 app.post('/api/logout', async (req, res) => {
   try {
+    live.stopCallBridge();
     if (watcher) clearInterval(watcher);
     if (browser) {
       await browser.close();
@@ -71,7 +74,8 @@ app.post('/api/logout', async (req, res) => {
       status: 'starting',
       qrImage: null,
       message: 'Session cleared. Restarting for new QR...',
-      caller: null
+      caller: null,
+      transcripts: []
     };
 
     res.json({ ok: true });
@@ -92,7 +96,6 @@ function hasSavedCredentials() {
   return fs.existsSync(STORAGE_FILE) || fs.existsSync(SESSION_DIR);
 }
 
-// Save WhatsApp Web's localStorage to session-storage.json
 async function saveLocalStorage(page) {
   const data = await page.evaluate(() => {
     const items = {};
@@ -107,7 +110,6 @@ async function saveLocalStorage(page) {
   console.log('Saved localStorage credentials to session-storage.json');
 }
 
-// Restore saved localStorage before web.whatsapp.com loads
 async function restoreLocalStorage(page) {
   if (!fs.existsSync(STORAGE_FILE)) return;
 
@@ -121,14 +123,23 @@ async function restoreLocalStorage(page) {
   console.log('Restored saved localStorage credentials.');
 }
 
-// Runs right after a call is auto-answered (ready for STT -> Reply -> TTS)
-async function onCallAnswered(caller) {
-  console.log(`Audio pipeline ready for call with "${caller}".`);
-  // Next step:
-  // 1. await audio.recordCallerAudio('./caller.wav', 5);  // Catch caller voice
-  // 2. const text = await speechToText('./caller.wav');   // Convert voice -> text
-  // 3. const replyFile = await textToSpeech(replyText);   // Convert reply -> audio
-  // 4. await audio.speakToCaller(replyFile);              // Play into virtual mic
+// Start real-time Gemini Live voice & transcript bridge right when a call is answered
+function onCallAnswered(caller) {
+  console.log(`Starting Gemini Live real-time voice for "${caller}"...`);
+  state.transcripts = [];
+
+  live.startCallBridge({
+    onTranscript: ({ role, text }) => {
+      if (!text) return;
+      const last = state.transcripts[state.transcripts.length - 1];
+      if (last && last.role === role) {
+        last.text = text;
+      } else {
+        state.transcripts.push({ role, text });
+        if (state.transcripts.length > 20) state.transcripts.shift();
+      }
+    }
+  });
 }
 
 // Install an instant MutationObserver inside WhatsApp Web so every call is answered reliably
@@ -141,10 +152,11 @@ async function installCallObserver(page) {
       console.log(`Incoming call from "${caller}" answered! (clicked: ${detail})`);
       state.status = 'in_call';
       state.caller = caller;
-      state.message = `In call with ${caller} (auto-answered)`;
+      state.message = `In call with ${caller} (Gemini Live active)`;
       onCallAnswered(caller);
     } else if (event === 'ended' && state.status === 'in_call') {
-      console.log('Call ended. Back to waiting for calls...');
+      console.log('Call ended. Stopping Gemini Live and waiting for next call...');
+      live.stopCallBridge();
       state.status = 'logged_in';
       state.caller = null;
       state.message = 'WhatsApp connected — waiting for calls...';
@@ -184,7 +196,6 @@ async function installCallObserver(page) {
       );
 
       if (declineBtn && Date.now() - lastAnswerTime > 2500) {
-        // Only look for Accept INSIDE the same incoming-call container (never the sidebar!)
         const callContainer =
           declineBtn.closest('[role="dialog"], [data-testid*="call"]') ||
           declineBtn.parentElement?.parentElement ||
@@ -209,7 +220,6 @@ async function installCallObserver(page) {
           const caller = extractCallerName(callContainer);
           const detail = getLabel(acceptBtn) || acceptBtn.querySelector('[data-icon]')?.getAttribute('data-icon') || 'button';
 
-          // Trigger pointer + mouse click so React always handles it
           acceptBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
           acceptBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
           acceptBtn.click();
@@ -236,7 +246,6 @@ async function installCallObserver(page) {
       }
     }
 
-    // Fire immediately on DOM changes + lightweight 500ms backup check
     const observer = new MutationObserver(scanForCall);
     observer.observe(document.body, { childList: true, subtree: true });
     setInterval(scanForCall, 500);
@@ -246,7 +255,6 @@ async function installCallObserver(page) {
   console.log('Instant call observer installed.');
 }
 
-// Check if WhatsApp's "Select/Click to reload QR code" overlay is shown and refresh it
 async function reloadExpiredQrIfNeeded(page) {
   if (isReloadingQr) return true;
 
@@ -292,23 +300,20 @@ async function reloadExpiredQrIfNeeded(page) {
   return true;
 }
 
-// Open WhatsApp Web, reuse saved credentials, and watch for incoming calls
 async function startWhatsApp() {
   try {
-    // Auto-start PulseAudio and create virtual speaker & mic
     audio.setupPulseAudio();
 
     const foundSession = hasSavedCredentials();
 
-    // Launch headless Chromium with anti-throttling flags for instant call detection
     browser = await puppeteer.launch({
       executablePath: getChromiumPath(),
       headless: 'new',
       userDataDir: SESSION_DIR,
       env: {
         ...process.env,
-        PULSE_SINK: audio.SPEAKER_SINK,   // Caller's voice goes here
-        PULSE_SOURCE: audio.MIC_SOURCE    // Chromium's mic listens here
+        PULSE_SINK: audio.SPEAKER_SINK,
+        PULSE_SOURCE: audio.MIC_SOURCE
       },
       args: [
         '--no-sandbox',
@@ -324,7 +329,6 @@ async function startWhatsApp() {
       ]
     });
 
-    // Grant microphone, camera, and notifications permissions automatically
     const context = browser.defaultBrowserContext();
     await context.overridePermissions('https://web.whatsapp.com', [
       'microphone',
@@ -355,7 +359,6 @@ async function startWhatsApp() {
       timeout: 60000
     });
 
-    // Watch for login / QR code (stops heavy polling once logged in)
     watcher = setInterval(async () => {
       if (!browser) {
         clearInterval(watcher);
@@ -377,7 +380,6 @@ async function startWhatsApp() {
             state.message = 'WhatsApp connected — waiting for calls...';
           }
 
-          // Switch to instant zero-delay MutationObserver and stop polling
           await installCallObserver(page);
           clearInterval(watcher);
           return;
