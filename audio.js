@@ -103,7 +103,7 @@ function startCallerCapture(onChunk) {
       '--rate=16000',
       '--channels=1',
       '--format=s16le',
-      '--latency-msec=40'
+      '--latency-msec=80'
     ],
     { env: process.env }
   );
@@ -155,7 +155,7 @@ function startAiSpeaker() {
         '--rate=24000',
         '--channels=1',
         '--format=s16le',
-        '--latency-msec=40'
+        '--latency-msec=150'
       ],
       { env: process.env }
     );
