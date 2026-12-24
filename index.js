@@ -123,7 +123,7 @@ async function restoreLocalStorage(page) {
   console.log('Restored saved localStorage credentials.');
 }
 
-// Start real-time Gemini Live voice & transcript bridge right when a call is answered
+// Start real-time Gemini Live voice, greeting, and transcript bridge right when a call is answered
 function onCallAnswered(caller) {
   console.log(`Starting Gemini Live real-time voice for "${caller}"...`);
   state.transcripts = [];
@@ -149,7 +149,7 @@ async function installCallObserver(page) {
 
   await page.exposeFunction('notifyCallState', (event, caller, detail) => {
     if (event === 'answered') {
-      if (state.status === 'in_call') return; // Never double-start for the same call
+      if (state.status === 'in_call') return;
       console.log(`Incoming call from "${caller}" answered! (clicked: ${detail})`);
       state.status = 'in_call';
       state.caller = caller;
@@ -191,7 +191,7 @@ async function installCallObserver(page) {
     function scanForCall() {
       const visibleButtons = Array.from(document.querySelectorAll('button, [role="button"]')).filter(isVisible);
 
-      // 1. Only answer when NOT already in a call (prevents double-clicking Accept!)
+      // 1. Only answer when NOT already in a call
       if (!inCall) {
         const declineBtn = visibleButtons.find((el) =>
           /\b(decline|reject|ignore)\b/i.test(getLabel(el)) ||
@@ -235,7 +235,7 @@ async function installCallObserver(page) {
         return;
       }
 
-      // 2. While in a call, detect active call controls (including WhatsApp 2026 ic-* icons)
+      // 2. While in a call, detect active call controls
       const hasActiveCallControls = visibleButtons.some((el) => {
         const label = getLabel(el);
         const icon = el.querySelector('[data-icon]')?.getAttribute('data-icon') || '';
@@ -249,7 +249,6 @@ async function installCallObserver(page) {
         sawActiveCallUI = true;
         missingCount = 0;
       } else if (sawActiveCallUI) {
-        // Require 3 consecutive checks (~1.5s) with no call controls before ending
         missingCount++;
         if (missingCount >= 3) {
           inCall = false;
@@ -258,7 +257,6 @@ async function installCallObserver(page) {
           window.notifyCallState('ended', null, '');
         }
       } else if (Date.now() - lastAnswerTime > 15000) {
-        // Fallback if call never connected after 15 seconds
         inCall = false;
         missingCount = 0;
         window.notifyCallState('ended', null, '');
@@ -322,6 +320,7 @@ async function reloadExpiredQrIfNeeded(page) {
 async function startWhatsApp() {
   try {
     audio.setupPulseAudio();
+    live.preloadGreeting(); // Pre-generate and cache the Gemini TTS greeting in RAM
 
     const foundSession = hasSavedCredentials();
 

@@ -21,18 +21,58 @@ function loadEnvFile() {
 
 loadEnvFile();
 
-// Your Render Gemini Live WebSocket gateway
+// Your Render Gemini Live & Gemini TTS endpoints
+const BASE_HTTP_URL =
+  process.env.GEMINI_TTS_URL || 'https://whresponse-gemini-tts.onrender.com';
 const LIVE_URL =
   process.env.GEMINI_LIVE_URL ||
-  'wss://whresponse-gemini-tts.onrender.com/v1/live/general';
+  BASE_HTTP_URL.replace(/^http/, 'ws') + '/v1/live/general';
+const GREETING_TEXT =
+  process.env.GREETING_TEXT ||
+  'Hello! Thanks for calling. How can I help you today?';
 
 let activeWs = null;
 let capture = null;
 let speaker = null;
+let cachedGreetingPcm = null;
 
-// Start real-time two-way voice bridge between WhatsApp call and Gemini Live
-function startCallBridge({ onTranscript } = {}) {
-  // Never start a duplicate bridge if one is already connecting or open
+// Fetch the greeting message audio from Gemini TTS (/tts/stream -> 24kHz mono s16le PCM)
+async function preloadGreeting() {
+  const token = process.env.TTS_BEARER_TOKEN;
+  if (!token) {
+    console.warn('[TTS] Missing TTS_BEARER_TOKEN — skipping greeting preload.');
+    return null;
+  }
+  if (cachedGreetingPcm) return cachedGreetingPcm;
+
+  try {
+    console.log(`[TTS] Generating greeting via Gemini TTS: "${GREETING_TEXT}"`);
+    const res = await fetch(`${BASE_HTTP_URL}/tts/stream`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ text: GREETING_TEXT })
+    });
+
+    if (!res.ok) {
+      console.error(`[TTS] Greeting failed (HTTP ${res.status}): ${await res.text()}`);
+      return null;
+    }
+
+    const arrayBuf = await res.arrayBuffer();
+    cachedGreetingPcm = Buffer.from(arrayBuf);
+    console.log(`[TTS] Greeting ready (${cachedGreetingPcm.length} bytes PCM cached).`);
+    return cachedGreetingPcm;
+  } catch (err) {
+    console.error('[TTS] Greeting fetch error:', err.message);
+    return null;
+  }
+}
+
+// Start real-time two-way voice bridge + play Gemini TTS greeting right away
+async function startCallBridge({ onTranscript } = {}) {
   if (activeWs && (activeWs.readyState === WebSocket.CONNECTING || activeWs.readyState === WebSocket.OPEN)) {
     console.log('[Live] Already connected to Gemini Live — ignoring duplicate start.');
     return;
@@ -46,9 +86,23 @@ function startCallBridge({ onTranscript } = {}) {
     return;
   }
 
-  console.log('[Live] Connecting to Gemini Live gateway...');
+  // Open the virtual mic audio player immediately
   speaker = audio.startAiSpeaker();
 
+  // Play the Gemini TTS greeting right after answering (1 second pause so WhatsApp WebRTC audio connects)
+  preloadGreeting().then((pcm) => {
+    if (!pcm || !speaker) return;
+    setTimeout(() => {
+      if (!speaker) return;
+      console.log(`\n[AI Greeting] ${GREETING_TEXT}`);
+      speaker.write(pcm);
+      if (onTranscript) {
+        onTranscript({ role: 'ai', text: GREETING_TEXT });
+      }
+    }, 1000);
+  });
+
+  console.log('[Live] Connecting to Gemini Live gateway...');
   const socket = new WebSocket(LIVE_URL, {
     headers: { Authorization: `Bearer ${token}` },
     perMessageDeflate: false
@@ -159,4 +213,4 @@ function stopCallBridge() {
   }
 }
 
-module.exports = { startCallBridge, stopCallBridge };
+module.exports = { preloadGreeting, startCallBridge, stopCallBridge };
