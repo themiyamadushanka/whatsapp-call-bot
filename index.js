@@ -328,6 +328,7 @@ async function startWhatsApp() {
       executablePath: getChromiumPath(),
       headless: 'new',
       userDataDir: SESSION_DIR,
+      ignoreDefaultArgs: ['--mute-audio'],
       env: {
         ...process.env,
         PULSE_SINK: audio.SPEAKER_SINK,
