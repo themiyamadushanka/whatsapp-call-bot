@@ -235,6 +235,27 @@ async function startWhatsApp() {
           return;
         }
 
+        // Auto-click WhatsApp's "Select to reload QR code" overlay if QR timed out
+        const reloaded = await page.evaluate(() => {
+          const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
+          const reloadBtn = buttons.find((el) =>
+            /reload qr/i.test(el.textContent || el.getAttribute('aria-label') || '')
+          );
+          if (reloadBtn) {
+            reloadBtn.click();
+            return true;
+          }
+          return false;
+        });
+
+        if (reloaded) {
+          console.log('QR code timed out — auto-clicked reload!');
+          state.status = 'loading';
+          state.qrImage = null;
+          state.message = 'Reloading fresh QR code...';
+          return;
+        }
+
         const qrCanvas =
           (await page.$('canvas[aria-label*="QR"]')) ||
           (await page.$('div[data-ref] canvas')) ||
