@@ -23,6 +23,7 @@ let browser = null;
 let activePage = null;
 let watcher = null;
 let sessionSaved = false;
+let callObserverInstalled = false;
 let isReloadingQr = false;
 
 app.use(express.static(path.join(__dirname, 'public')));
@@ -64,6 +65,7 @@ app.post('/api/logout', async (req, res) => {
     fs.rmSync(SESSION_DIR, { recursive: true, force: true });
     fs.rmSync(STORAGE_FILE, { force: true });
     sessionSaved = false;
+    callObserverInstalled = false;
 
     state = {
       status: 'starting',
@@ -129,96 +131,93 @@ async function onCallAnswered(caller) {
   // 4. await audio.speakToCaller(replyFile);              // Play into virtual mic
 }
 
-// Look for a real incoming WhatsApp call Accept button and click it automatically
-async function checkAndAnswerCall(page) {
-  const result = await page.evaluate(() => {
-    const isVisible = (el) => {
-      if (!el) return false;
-      const rect = el.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0;
-    };
+// Install an instant MutationObserver inside WhatsApp Web so calls are answered immediately
+async function installCallObserver(page) {
+  if (callObserverInstalled) return;
+  callObserverInstalled = true;
+
+  // Expose a callback so the browser page can notify Node.js the instant a call starts/ends
+  await page.exposeFunction('notifyCallState', (event, caller) => {
+    if (event === 'answered') {
+      console.log(`Incoming call from "${caller}" detected — auto-answered instantly!`);
+      state.status = 'in_call';
+      state.caller = caller;
+      state.message = `In call with ${caller} (auto-answered)`;
+      onCallAnswered(caller);
+    } else if (event === 'ended' && state.status === 'in_call') {
+      console.log('Call ended. Back to waiting for calls.');
+      state.status = 'logged_in';
+      state.caller = null;
+      state.message = 'WhatsApp connected — waiting for calls...';
+    }
+  });
+
+  await page.evaluate(() => {
+    let inCall = false;
+    let lastAnswerTime = 0;
 
     const getLabel = (el) =>
       `${el.textContent || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`.trim();
 
-    const visibleButtons = Array.from(document.querySelectorAll('button, [role="button"]')).filter(isVisible);
+    function scanForCall() {
+      const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
 
-    // 1. Best check: incoming call popup has BOTH a Decline/Reject/Ignore button AND an Accept/Answer button
-    const hasDeclineBtn = visibleButtons.some((el) =>
-      /\b(decline|reject|ignore)\b/i.test(getLabel(el)) ||
-      Boolean(el.querySelector('span[data-icon*="call-decline"], span[data-icon*="call-reject"]'))
-    );
-
-    let acceptBtn = null;
-
-    if (hasDeclineBtn) {
-      acceptBtn = visibleButtons.find((el) =>
-        /\b(accept|answer|join)\b/i.test(getLabel(el)) ||
-        Boolean(el.querySelector('span[data-icon*="call-accept"], span[data-icon*="call-answer"], span[data-icon*="phone"]'))
+      // Check for incoming call popup (Decline/Reject/Ignore + Accept/Answer)
+      const hasDecline = buttons.some((el) =>
+        el.offsetParent !== null && (
+          /\b(decline|reject|ignore)\b/i.test(getLabel(el)) ||
+          Boolean(el.querySelector('span[data-icon*="call-decline"], span[data-icon*="call-reject"]'))
+        )
       );
-    }
 
-    // 2. Direct call-specific icon or aria-label fallback
-    if (!acceptBtn) {
-      const directSelectors = [
-        'span[data-icon="call-accept"]',
-        'span[data-icon="call-answer"]',
-        'button[aria-label*="Accept voice call" i]',
-        'button[aria-label*="Accept video call" i]',
-        'button[aria-label*="Answer call" i]',
-        'div[role="button"][aria-label*="Accept voice call" i]',
-        'div[role="button"][aria-label*="Accept video call" i]',
-        'div[role="button"][aria-label*="Answer call" i]'
-      ];
-      for (const sel of directSelectors) {
-        const el = document.querySelector(sel);
-        if (isVisible(el)) {
-          acceptBtn = el.closest('button, [role="button"]') || el;
-          break;
+      if (hasDecline && Date.now() - lastAnswerTime > 3000) {
+        const acceptBtn = buttons.find((el) =>
+          el.offsetParent !== null && (
+            /\b(accept|answer|join)\b/i.test(getLabel(el)) ||
+            Boolean(el.querySelector('span[data-icon*="call-accept"], span[data-icon*="call-answer"], span[data-icon*="phone"]'))
+          )
+        );
+
+        if (acceptBtn) {
+          lastAnswerTime = Date.now();
+          inCall = true;
+          const container = acceptBtn.closest('[role="dialog"], [data-testid*="call"]');
+          let caller = 'Unknown caller';
+          if (container) {
+            const nameEl = container.querySelector('span[dir="auto"], h1, h2');
+            const name = nameEl ? nameEl.textContent.trim() : '';
+            if (name && !/wa-wordmark|whatsapp/i.test(name)) caller = name;
+          }
+          acceptBtn.click();
+          window.notifyCallState('answered', caller);
+          return;
+        }
+      }
+
+      // Check if an active call just ended
+      if (inCall && Date.now() - lastAnswerTime > 2000) {
+        const hasEndBtn = buttons.some((el) =>
+          el.offsetParent !== null && (
+            /\b(end call|leave call|hang up)\b/i.test(getLabel(el)) ||
+            Boolean(el.querySelector('span[data-icon*="call-end"]'))
+          )
+        );
+        if (!hasEndBtn) {
+          inCall = false;
+          window.notifyCallState('ended', null);
         }
       }
     }
 
-    if (acceptBtn) {
-      const container = acceptBtn.closest('[role="dialog"], [data-testid*="call"]');
-      let caller = 'Unknown caller';
-      if (container) {
-        const nameEl = container.querySelector('span[dir="auto"], h1, h2');
-        const name = nameEl ? nameEl.textContent.trim() : '';
-        if (name && !/wa-wordmark|whatsapp/i.test(name)) {
-          caller = name;
-        }
-      }
-      acceptBtn.click();
-      return { answered: true, caller };
-    }
+    // Fire immediately whenever WhatsApp Web adds/changes DOM elements
+    const observer = new MutationObserver(scanForCall);
+    observer.observe(document.body, { childList: true, subtree: true });
 
-    // Check if we are currently in an active call
-    const endCallEl = visibleButtons.find((el) =>
-      /\b(end call|leave call|hang up)\b/i.test(getLabel(el)) ||
-      Boolean(el.querySelector('span[data-icon*="call-end"]'))
-    );
-
-    return { answered: false, inCall: Boolean(endCallEl) };
+    // Run once right away
+    scanForCall();
   });
 
-  if (result.answered) {
-    console.log(`Incoming call from "${result.caller}" detected — auto-answered!`);
-    state.status = 'in_call';
-    state.caller = result.caller;
-    state.message = `In call with ${result.caller} (auto-answered)`;
-    onCallAnswered(result.caller);
-  } else if (result.inCall) {
-    state.status = 'in_call';
-    state.message = state.caller
-      ? `In call with ${state.caller} (auto-answered)`
-      : 'In call (auto-answered)';
-  } else if (state.status === 'in_call') {
-    console.log('Call ended. Back to waiting for calls.');
-    state.status = 'logged_in';
-    state.caller = null;
-    state.message = 'WhatsApp connected — waiting for calls...';
-  }
+  console.log('Instant call observer installed.');
 }
 
 // Check if WhatsApp's "Select/Click to reload QR code" overlay is shown and refresh it
@@ -275,7 +274,7 @@ async function startWhatsApp() {
 
     const foundSession = hasSavedCredentials();
 
-    // Launch headless Chromium routed to our PulseAudio virtual speaker & mic
+    // Launch headless Chromium with anti-throttling flags for instant call detection
     browser = await puppeteer.launch({
       executablePath: getChromiumPath(),
       headless: 'new',
@@ -289,6 +288,11 @@ async function startWhatsApp() {
         '--no-sandbox',
         '--disable-setuid-sandbox',
         '--disable-dev-shm-usage',
+        '--disable-gpu',
+        '--disable-extensions',
+        '--disable-background-timer-throttling',
+        '--disable-renderer-backgrounding',
+        '--disable-backgrounding-occluded-windows',
         '--use-fake-ui-for-media-stream',
         '--autoplay-policy=no-user-gesture-required'
       ]
@@ -325,7 +329,7 @@ async function startWhatsApp() {
       timeout: 60000
     });
 
-    // Watch every 1 second for login, QR code, or incoming calls
+    // Watch for login / QR code (stops heavy polling once logged in)
     watcher = setInterval(async () => {
       if (!browser) {
         clearInterval(watcher);
@@ -347,11 +351,12 @@ async function startWhatsApp() {
             state.message = 'WhatsApp connected — waiting for calls...';
           }
 
-          await checkAndAnswerCall(page);
+          // Switch to instant zero-delay MutationObserver and stop polling
+          await installCallObserver(page);
+          clearInterval(watcher);
           return;
         }
 
-        // If QR expired ("Select to reload QR code"), refresh it instead of screenshotting the box
         if (await reloadExpiredQrIfNeeded(page)) {
           return;
         }
