@@ -91,7 +91,7 @@ function getPcmPeak(buf) {
 // 2. Real-time capture using native PulseAudio parec (16kHz mono s16le, 40ms frames)
 function startCallerCapture(onChunk) {
   ensureRuntimeDir();
-  const FRAME_BYTES = 640; // 320 samples * 2 bytes = 20ms at 16kHz (Phonic max is 40ms)
+  const FRAME_BYTES = 1280; // 640 samples * 2 bytes = 40ms at 16kHz
   let buffer = Buffer.alloc(0);
   let lastLevelLog = 0;
   let maxPeakSinceLog = 0;
