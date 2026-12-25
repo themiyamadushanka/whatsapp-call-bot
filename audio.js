@@ -125,7 +125,7 @@ function startCallerCapture(onChunk) {
     while (buffer.length >= FRAME_BYTES) {
       const frame = buffer.subarray(0, FRAME_BYTES);
       buffer = buffer.subarray(FRAME_BYTES);
-      onChunk(frame);
+      onChunk(frame, peak);
     }
   });
 
