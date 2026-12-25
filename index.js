@@ -122,13 +122,43 @@ async function restoreLocalStorage(page) {
 
   console.log('Restored saved localStorage credentials.');
 }
+// Click WhatsApp Web's End Call / Hang Up button when Gemini ends the call professionally
+async function hangUpCall(page) {
+  if (!page) return;
+  try {
+    const clicked = await page.evaluate(() => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+      const buttons = Array.from(document.querySelectorAll('button, [role="button"]')).filter(isVisible);
+      const endBtn = buttons.find((el) => {
+        const label = `${el.textContent || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`;
+        const icon = el.querySelector('[data-icon]')?.getAttribute('data-icon') || '';
+        return /\b(end call|leave call|hang up)\b/i.test(label) || /end-call|call-end|ic-call-end/i.test(icon);
+      });
+      if (endBtn) {
+        endBtn.click();
+        return true;
+      }
+      return false;
+    });
+    if (clicked) {
+      console.log('\n[Call] Clicked End Call button automatically.');
+    }
+  } catch (err) {
+    console.error('[Call] Failed to click End Call:', err.message);
+  }
+}
 
 // Start real-time Gemini Live voice, greeting, and transcript bridge right when a call is answered
 function onCallAnswered(caller) {
   console.log(`Starting Gemini Live real-time voice for "${caller}"...`);
   state.transcripts = [];
 
-  live.startCallBridge({
+  live.startCallBridge({ onEndCall: () => hangUpCall(activePage),
+                         
     onTranscript: ({ role, text }) => {
       if (!text) return;
       const last = state.transcripts[state.transcripts.length - 1];
